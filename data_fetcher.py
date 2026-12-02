@@ -201,6 +201,7 @@ def _fetch_from_sources() -> Optional[Dict[str, Any]]:
     gold_close = series["gold"]
     metals_gold: Optional[float] = None
     public_gold: Optional[float] = None
+    public_gold_source: Optional[str] = None
     if gold_close is None:
         try:
             metals_gold = _metals_api_gold()
@@ -209,10 +210,14 @@ def _fetch_from_sources() -> Optional[Dict[str, Any]]:
         if metals_gold is None:
             try:
                 public_gold = _goldprice_dev_gold()
+                if public_gold is not None:
+                    public_gold_source = "goldprice.dev"
             except Exception as exc:
                 warnings.append(f"تعذر استخدام goldprice.dev الاحتياطي: {exc}")
                 try:
                     public_gold = _public_gold_api()
+                    if public_gold is not None:
+                        public_gold_source = "Gold-API"
                 except Exception as public_exc:
                     warnings.append(f"تعذر استخدام Gold-API العام: {public_exc}")
 
@@ -269,6 +274,14 @@ def _fetch_from_sources() -> Optional[Dict[str, Any]]:
         if available_secondary < 3:
             warnings.append("يُعرض سعر الذهب من مصدر احتياطي مع مؤشرات ثانوية افتراضية.")
 
+    dxy_source = source_by_name.get("dxy", "احتياطي ثابت: dxy_change=0.0") if dxy_change is not None else "احتياطي ثابت: dxy_change=0.0 (سجل غير كافٍ)"
+    nasdaq_source = (
+        f"{source_by_name['nasdaq']} (^IXIC/NASDAQ, not S&P 500)"
+        if nasdaq_change is not None and "nasdaq" in source_by_name
+        else "احتياطي ثابت: sp500_change_5d=0.0 (المؤشر هو NASDAQ؛ سجل غير كافٍ)"
+    )
+    vix_source = source_by_name.get("vix", "احتياطي ثابت: vix=20.0") if vix_value is not None else "احتياطي ثابت: vix=20.0"
+
     result: Dict[str, Any] = {
         "current_price": current_price,
         "price_change": price_change,
@@ -285,6 +298,25 @@ def _fetch_from_sources() -> Optional[Dict[str, Any]]:
         "gold_ai_correlation": gold_equity_corr,
         **MANUAL_DEFAULTS,
         "data_source": source,
+        "data_sources": {
+            "current_price": source_by_name.get("gold") or ("Metals-API" if metals_gold is not None else public_gold_source or "غير متاح"),
+            "gold_change_1d": source_by_name.get("gold", "احتياطي ثابت/غير متاح"),
+            "gold_change_5d": source_by_name.get("gold", "احتياطي ثابت/غير متاح"),
+            "gold_change_20d": source_by_name.get("gold", "احتياطي ثابت/غير متاح"),
+            "gold_volatility_10d": source_by_name.get("gold", "احتياطي ثابت/غير متاح"),
+            "dxy_change": dxy_source,
+            "sp500_change_5d": nasdaq_source,
+            "vix": vix_source,
+            "tip_change": "قيمة افتراضية ثابتة في MANUAL_DEFAULTS",
+            "cpi_change": "قيمة افتراضية ثابتة في MANUAL_DEFAULTS",
+            "fed_stance": "قيمة افتراضية ثابتة في MANUAL_DEFAULTS",
+            "algo_intensity": "قيمة افتراضية ثابتة في MANUAL_DEFAULTS",
+            "open_interest_ratio": "قيمة افتراضية ثابتة في MANUAL_DEFAULTS",
+            "etf_outflow_ratio": "قيمة افتراضية ثابتة في MANUAL_DEFAULTS",
+            "ai_bubble_score": "قيمة افتراضية ثابتة في MANUAL_DEFAULTS",
+            "ai_earnings_surprise": "قيمة افتراضية ثابتة في MANUAL_DEFAULTS",
+            "ipo_sentiment": "قيمة افتراضية ثابتة في MANUAL_DEFAULTS",
+        },
         "data_quality": quality,
         "data_warnings": warnings,
         "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),

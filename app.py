@@ -9,6 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st  # type: ignore[reportMissingImports]
 
 from data_fetcher import fetch_live_data  # type: ignore[reportMissingImports]
+from market_chart import ChartDataError, load_chart_data
 from model import gold_x_model  # type: ignore[reportMissingImports]
 from advanced_layers import advanced_summary, build_advanced_snapshot, fetch_optional_market_data
 
@@ -176,6 +177,44 @@ with main_tab:
         )
     with col3:
         st.metric("درجة الثقة", f"{result['confidence']:.1f}/10")
+
+    st.markdown('<div class="section-kicker">📈 السجل التاريخي لعقود الذهب GC=F</div>', unsafe_allow_html=True)
+
+    @st.cache_data(ttl=300, show_spinner=False)
+    def load_local_gold_history():
+        return load_chart_data()
+
+    try:
+        history_metadata, history_frame = load_local_gold_history()
+    except ChartDataError as exc:
+        st.warning(f"السجل التاريخي غير متاح أو غير صالح، لذلك لم يُعرض أي رسم: {exc}")
+    else:
+        st.caption(
+            f"المصدر: {history_metadata['source']} · الرمز: GC=F · "
+            f"آخر تحديث: {history_metadata['updated_at_utc']}"
+        )
+        history_figure = go.Figure(
+            go.Candlestick(
+                x=history_frame["date"],
+                open=history_frame["open"],
+                high=history_frame["high"],
+                low=history_frame["low"],
+                close=history_frame["close"],
+                name="GC=F",
+                increasing_line_color="#16804A",
+                decreasing_line_color="#C2413B",
+            )
+        )
+        history_figure.update_layout(
+            height=430,
+            margin=dict(l=10, r=10, t=20, b=10),
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(family="IBM Plex Sans Arabic", color="#42516A"),
+            xaxis=dict(title="تاريخ الجلسة", showgrid=False, rangeslider=dict(visible=False)),
+            yaxis=dict(title="السعر (USD)", gridcolor="rgba(23,32,51,.10)"),
+        )
+        st.plotly_chart(history_figure, use_container_width=True, config={"displayModeBar": True})
 
     regime_meta = {
         "NORMAL": ("🟢", "حالة السوق: NORMAL", "regime-normal"),
