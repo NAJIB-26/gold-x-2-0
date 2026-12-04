@@ -220,8 +220,18 @@ def opening_gap_forecast(data: Dict[str, Any]) -> Dict[str, Any]:
 
 def gold_x_model(data: Dict[str, Any]) -> Dict[str, Any]:
     """الدالة الرئيسية التي تجمع الطبقات وتنتج مخرجات لوحة التحكم."""
-    fallback_mode = str(data.get("data_quality", "")) in {"fallback", "cached"} or not bool(
-        data.get("gold_history_available", True)
+    data_quality = str(data.get("data_quality", "")).strip().lower()
+    data_source = str(data.get("data_source", "")).strip().lower()
+    fallback_source = any(
+        marker in data_source
+        for marker in ("goldprice.dev", "gold-api", "metals-api", "مصدر بديل", "احتياطي")
+    )
+    # لا ننتج اتجاهاً من سعر بديل حتى لو وصلت لقطة تاريخية قديمة أو موسومة
+    # بجودة غير مكتملة؛ السعر البديل مرجعي فقط إلى أن يعود سجل موثوق.
+    fallback_mode = (
+        data_quality in {"fallback", "cached"}
+        or fallback_source
+        or not bool(data.get("gold_history_available", True))
     )
     regime = detect_regime(
         data["vix"],
