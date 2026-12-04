@@ -65,10 +65,12 @@ def economic_model(
     regime: MarketRegime,
 ) -> float:
     """طبقة المؤشرات الاقتصادية؛ التغيرات كلها نسب عشرية."""
+    # fed_stance: قيمة سالبة = ميل تيسيري يدعم الذهب، وموجبة = تشدد يضغط عليه.
+    # المعامل صغير لأن fed_stance مؤشر نوعي لا نسبة سعرية مباشرة.
     betas = {
-        MarketRegime.NORMAL: (-0.85, -1.20, 0.55, 0.20),
-        MarketRegime.STRESS: (-0.60, -0.90, 0.70, 0.15),
-        MarketRegime.CRISIS: (-0.30, -0.40, 0.30, 0.05),
+        MarketRegime.NORMAL: (-0.85, -1.20, 0.55, -0.02),
+        MarketRegime.STRESS: (-0.60, -0.90, 0.70, -0.015),
+        MarketRegime.CRISIS: (-0.30, -0.40, 0.30, -0.01),
     }
     beta_dxy, beta_tip, beta_cpi, beta_fed = betas[regime]
     return (
@@ -159,65 +161,11 @@ def forced_selling_radar(
     return {"status": status, "score": score, "msg": msg}
 
 
-def opening_gap_forecast(data: Dict[str, Any]) -> Dict[str, Any]:
-    """تقدير اتجاه ونطاق افتتاح الذهب بعد عطلة أو نهاية أسبوع.
-
-    هذا تقدير احتمالي تعليمي، وليس سعراً مضموناً. عند غياب السجل التاريخي
-    نمتنع عن استخدام القيم الافتراضية حتى لا نعرض إشارة مضللة للمستخدم.
-    """
-    quality = str(data.get("data_quality", "unknown"))
-    history_available = bool(data.get("gold_history_available", False))
-    if quality == "fallback" or not history_available:
-        return {
-            "status": "INSUFFICIENT",
-            "direction": "غير قابل للتقدير حالياً",
-            "expected_pct": None,
-            "lower_pct": None,
-            "upper_pct": None,
-            "probability_up": None,
-            "confidence": 0.0,
-            "message": "لا يوجد سجل تاريخي موثوق كافٍ لحساب فجوة الافتتاح. لا تعتمد على الإشارة الحالية.",
-        }
-
-    one_day = float(data.get("gold_change_1d", data.get("price_change", 0.0)) or 0.0)
-    five_day = float(data.get("gold_change_5d", 0.0) or 0.0)
-    dxy_change = float(data.get("dxy_change", 0.0) or 0.0)
-    equity_change = float(data.get("sp500_change_5d", 0.0) or 0.0)
-    volatility = float(data.get("gold_volatility_10d", 0.006) or 0.006)
-    volatility = min(max(volatility, 0.002), 0.04)
-
-    # زخم الذهب هو العامل الأكبر، مع عكس أثر الدولار وإضافة أثر المخاطرة.
-    expected = 0.45 * one_day + 0.25 * (five_day / 5.0) - 0.15 * dxy_change - 0.10 * equity_change
-    expected = min(max(expected, -0.04), 0.04)
-    band = max(0.003, volatility * 0.75)
-    lower = max(-0.06, expected - band)
-    upper = min(0.06, expected + band)
-    probability_up = min(0.85, max(0.15, 0.5 + expected / max(volatility * 3.0, 0.01)))
-
-    if expected > 0.0015:
-        direction = "ارتفاع مرجح"
-    elif expected < -0.0015:
-        direction = "هبوط مرجح"
-    else:
-        direction = "افتتاح قريب من الإغلاق"
-
-    confidence = 58.0 if quality == "live" else 42.0
-    if abs(expected) < volatility * 0.35:
-        confidence -= 8.0
-    return {
-        "status": "ESTIMATE",
-        "direction": direction,
-        "expected_pct": expected,
-        "lower_pct": lower,
-        "upper_pct": upper,
-        "probability_up": probability_up,
-        "confidence": max(0.0, confidence),
-        "message": "تقدير احتمالي مبني على الزخم والتقلب والدولار والأسهم، وليس ضماناً لسعر الافتتاح.",
-    }
-
-
 def gold_x_model(data: Dict[str, Any]) -> Dict[str, Any]:
     """الدالة الرئيسية التي تجمع الطبقات وتنتج مخرجات لوحة التحكم."""
+    fallback_mode = str(data.get("data_quality", "")) == "fallback" or not bool(
+        data.get("gold_history_available", True)
+    )
     regime = detect_regime(
         data["vix"],
         data["sp500_change_5d"],
@@ -246,23 +194,28 @@ def gold_x_model(data: Dict[str, Any]) -> Dict[str, Any]:
         regime,
     )
     weights = dynamic_weights(regime)
-    change = economic * weights["economic"] + flow * weights["flow"] + ai * weights["ai"]
+    layer_change = economic * weights["economic"] + flow * weights["flow"] + ai * weights["ai"]
+    # الزخم القصير يعدّل التوقع فقط عندما توجد بيانات تاريخية فعلية.
+    momentum = float(data.get("price_change", 0.0) or 0.0)
+    momentum = max(-0.03, min(0.03, momentum))
+    change = 0.0 if fallback_mode else layer_change + (0.35 * momentum)
     radar = forced_selling_radar(
         data["volume_spike"],
         data["price_change"],
         data["open_interest_ratio"],
         data["sp500_change_5d"],
     )
-    opening_gap = opening_gap_forecast(data)
-    predicted_price = data["current_price"] * (1 + change)
+    predicted_price = data["current_price"] * (1 + change) if not fallback_mode else data["current_price"]
     penalty = {
         MarketRegime.NORMAL: 0.0,
         MarketRegime.STRESS: -1.5,
         MarketRegime.CRISIS: -3.0,
     }[regime]
-    confidence = min(10.0, max(0.0, abs(change) * 10 + penalty))
+    confidence = 0.0 if fallback_mode else min(10.0, max(0.0, 3.0 + abs(change) * 20 + penalty))
 
-    if radar["status"] == "CRITICAL":
+    if fallback_mode:
+        recommendation = "⚪ لا يوجد توقع اتجاهي موثوق حتى يصل السجل التاريخي؛ السعر المعروض مرجعي فقط."
+    elif radar["status"] == "CRITICAL":
         recommendation = "⛔ لا تشترِ. انتظر 48–72 ساعة."
     elif change > 0.02 and confidence > 5:
         recommendation = "🟢 شراء (حسب خطة الدفعات)"
@@ -272,6 +225,8 @@ def gold_x_model(data: Dict[str, Any]) -> Dict[str, Any]:
         recommendation = "🟡 انتظار / حياد"
 
     warnings = []
+    if fallback_mode:
+        warnings.append("تم إيقاف التوقع الاتجاهي لأن المصدر الاحتياطي لا يوفر تاريخاً كافياً؛ لا يعني ذلك أن السعر سيتجه للهبوط.")
     if regime == MarketRegime.CRISIS:
         warnings.append("حالة السوق مصنفة كأزمة؛ تقل موثوقية الإشارات قصيرة الأجل.")
     elif regime == MarketRegime.STRESS:
@@ -286,9 +241,10 @@ def gold_x_model(data: Dict[str, Any]) -> Dict[str, Any]:
         "change_pct": change,
         "predicted_price": predicted_price,
         "confidence": confidence,
+        "fallback_mode": fallback_mode,
+        "momentum": momentum,
         "recommendation": recommendation,
         "radar": radar,
-        "opening_gap": opening_gap,
         "warnings": warnings,
         "breakdown": {"economic": economic, "flow": flow, "ai": ai},
         "weights": weights,
