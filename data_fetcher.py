@@ -1,5 +1,6 @@
 """موصل بيانات GOLD-X 2.0 متعدد المصادر مع فشل جزئي آمن."""
 
+import io
 import os
 import time
 from datetime import datetime, timezone
@@ -8,9 +9,10 @@ from typing import Any, Dict, Optional, cast
 import numpy as np
 import pandas as pd
 import requests
+from data_store import load_cached_data, save_cached_data
 try:
     import yfinance as yf  # type: ignore[reportMissingImports]
-except Exception:
+except Exception:  # يسمح بتشغيل المصدر الاحتياطي حتى عند تعذر تثبيت Yahoo.
     yf = None
 
 
@@ -34,13 +36,28 @@ TICKERS = {
     "vix": "^VIX",
 }
 
+# بدائل يومية عامة من FRED للمؤشرات الثانوية. DTWEXBGS هو مؤشر الدولار
+# الواسع وليس DXY نفسه، لذلك نعرض مصدره بوضوح ولا نقدمه كبديل مطابق.
+FRED_SERIES = {
+    "dxy": "DTWEXBGS",
+    "nasdaq": "NASDAQCOM",
+    "vix": "VIXCLS",
+}
+
 
 def _history(ticker: str, period: str = "1mo") -> Any:
     """تحميل سجل صغير بمحاولة واحدة حتى لا يعلق تشغيل Streamlit."""
     if yf is None:
         raise RuntimeError("مكتبة Yahoo Finance غير متاحة")
     try:
-        frame = yf.download(ticker, period=period, auto_adjust=False, progress=False, threads=False, timeout=5)
+        frame = yf.download(
+            ticker,
+            period=period,
+            auto_adjust=False,
+            progress=False,
+            threads=False,
+            timeout=5,
+        )
         if frame is None or frame.empty:
             raise ValueError(f"لم تصل بيانات للرمز {ticker}")
         if isinstance(frame.columns, pd.MultiIndex):
@@ -49,7 +66,7 @@ def _history(ticker: str, period: str = "1mo") -> Any:
         if cleaned.empty:
             raise ValueError(f"السجل فارغ للرمز {ticker}")
         return cleaned
-    except Exception as exc:
+    except Exception as exc:  # قد يحدث تقييد أو انقطاع مؤقت.
         raise ValueError(f"فشل جلب {ticker}: {exc}") from exc
 
 
@@ -59,6 +76,23 @@ def _close_series(ticker: str, period: str = "1mo") -> pd.Series:
     if series.empty:
         raise ValueError(f"لا توجد أسعار إغلاق صالحة للرمز {ticker}")
     return series
+
+
+def _fred_series(series_id: str, period: str = "1mo") -> pd.Series:
+    """تحميل سلسلة FRED العامة بصيغة CSV دون الحاجة إلى مفتاح API."""
+    response = requests.get(
+        f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}",
+        params={"cosd": "2026-01-01"},
+        timeout=8,
+    )
+    response.raise_for_status()
+    frame = pd.read_csv(io.StringIO(response.text))
+    if frame.shape[1] < 2:
+        raise ValueError(f"لم تصل سلسلة FRED {series_id}")
+    series = pd.to_numeric(frame.iloc[:, 1], errors="coerce").dropna()
+    if series.empty:
+        raise ValueError(f"سلسلة FRED {series_id} فارغة")
+    return series.tail(32).reset_index(drop=True)
 
 
 def _metals_api_key() -> str:
@@ -110,7 +144,7 @@ def _public_gold_api() -> Optional[float]:
 
 
 def _goldprice_dev_gold() -> Optional[float]:
-    """سعر XAU/USD احتياطي سريع لا يحتاج مفتاحاً في endpoint العام."""
+    """مصدر احتياطي مجاني لسعر XAU/USD، لا يحتاج مفتاحاً في endpoint العام."""
     response = requests.get(
         "https://api.goldprice.dev/v1/prices",
         params={"symbol": "XAU-USD-SPOT"},
@@ -118,7 +152,9 @@ def _goldprice_dev_gold() -> Optional[float]:
     )
     response.raise_for_status()
     symbols = response.json().get("symbols", [])
-    price = float(symbols[0].get("price", 0)) if symbols else 0.0
+    if not symbols:
+        raise ValueError("لم يُرجع goldprice.dev رموزاً")
+    price = float(symbols[0].get("price", 0))
     if price <= 0:
         raise ValueError("لم يُرجع goldprice.dev سعراً صالحاً")
     return price
@@ -137,16 +173,30 @@ def _latest(series: Optional[pd.Series]) -> Optional[float]:
     return float(series.iloc[-1])
 
 
-def fetch_live_data() -> Optional[Dict[str, Any]]:
-    """إرجاع البيانات مع مصدر وحالة جودة، دون إسقاط الموقع عند فشل مؤشر ثانوي."""
+def _fetch_from_sources() -> Optional[Dict[str, Any]]:
+    """محاولة تحديث البيانات من المصادر الخارجية دون استخدام التخزين المحلي."""
     warnings = []
     series: Dict[str, Optional[pd.Series]] = {}
+    source_by_name: Dict[str, str] = {}
 
-    try:
-        series["gold"] = _close_series(TICKERS["gold"], "1mo")
-    except Exception as exc:
-        series["gold"] = None
-        warnings.append(f"تعذر تحديث gold: {exc}")
+    for name, ticker in TICKERS.items():
+        try:
+            series[name] = _close_series(ticker, "1mo")
+            source_by_name[name] = "Yahoo Finance"
+        except Exception as exc:
+            series[name] = None
+            fred_id = FRED_SERIES.get(name)
+            if fred_id:
+                try:
+                    series[name] = _fred_series(fred_id)
+                    source_by_name[name] = f"FRED/{fred_id}"
+                    warnings.append(f"تم استخدام FRED/{fred_id} كبديل يومي لـ {name}.")
+                    continue
+                except Exception as fred_exc:
+                    warnings.append(f"تعذر تحديث {name} من Yahoo وFRED: {fred_exc}")
+            else:
+                if name != "gold":
+                    warnings.append(f"تعذر تحديث {name}: {exc}")
 
     gold_close = series["gold"]
     metals_gold: Optional[float] = None
@@ -170,35 +220,18 @@ def fetch_live_data() -> Optional[Dict[str, Any]]:
     if current_price is None:
         print("GOLD-X data fetch failed: no gold source available")
         return None
-
     if gold_close is None:
-        source = "Metals-API + defaults" if metals_gold is not None else "goldprice.dev أو Gold-API + defaults"
-        warnings.append("تم تجاوز المؤشرات الثانوية؛ لا يوجد سجل تاريخي كافٍ لحساب التغير أو التوقع.")
-        return {
-            "current_price": current_price,
-            "price_change": 0.0,
-            "gold_history_available": False,
-            "volume_spike": 1.0,
-            "dxy_change": 0.0,
-            "sp500_change_5d": 0.0,
-            "vix": 20.0,
-            "gold_equity_corr": 0.0,
-            "gold_ai_correlation": 0.0,
-            **MANUAL_DEFAULTS,
-            "data_source": source,
-            "data_quality": "fallback",
-            "data_warnings": warnings,
-            "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        }
+        warnings.append("تعذر مصدر الذهب الأساسي؛ تم استخدام سعر الذهب الاحتياطي بنجاح.")
 
-    for name in ("dxy", "nasdaq", "vix"):
-        try:
-            series[name] = _close_series(TICKERS[name], "1mo")
-        except Exception as exc:
-            series[name] = None
-            warnings.append(f"تعذر تحديث {name}: {exc}")
-
-    price_change = _series_change(gold_close, 1) or 0.0
+    observed_price_change = _series_change(gold_close, 1)
+    price_change = observed_price_change or 0.0
+    gold_change_5d = _series_change(gold_close, 5)
+    gold_change_20d = _series_change(gold_close, 20)
+    if gold_close is not None and len(gold_close) >= 6:
+        gold_returns = gold_close.pct_change().dropna()
+        gold_volatility_10d = float(gold_returns.tail(10).std()) if len(gold_returns) >= 3 else 0.006
+    else:
+        gold_volatility_10d = None
     dxy_change = _series_change(series["dxy"], 5)
     nasdaq_change = _series_change(series["nasdaq"], 5)
     vix_value = _latest(series["vix"])
@@ -215,24 +248,35 @@ def fetch_live_data() -> Optional[Dict[str, Any]]:
         gold_equity_corr = 0.0
 
     available_secondary = sum(value is not None for value in (dxy_change, nasdaq_change, vix_value))
-    if gold_close is not None and available_secondary == 3:
+    secondary_sources = {source_by_name.get(name) for name in ("dxy", "nasdaq", "vix") if source_by_name.get(name)}
+    if gold_close is not None and available_secondary == 3 and secondary_sources == {"Yahoo Finance"}:
         quality = "live"
         source = "Yahoo Finance"
     elif gold_close is not None:
         quality = "partial"
-        source = "Yahoo Finance + defaults"
-        warnings.append("بيانات الذهب متاحة، لكن بعض المؤشرات الثانوية تستخدم قيماً افتراضية.")
+        source = "Yahoo Finance + " + "+".join(sorted(secondary_sources or {"defaults"}))
+        if available_secondary < 3:
+            warnings.append("بيانات الذهب متاحة، لكن بعض المؤشرات الثانوية تستخدم قيماً افتراضية.")
     else:
         quality = "fallback"
         if metals_gold is not None:
-            source = "Metals-API + defaults"
+            gold_source = "Metals-API"
+        elif public_gold is not None:
+            gold_source = "goldprice.dev أو Gold-API"
         else:
-            source = "Gold-API + defaults"
-        warnings.append("يُعرض سعر الذهب من مصدر احتياطي مع مؤشرات ثانوية افتراضية.")
+            gold_source = "Gold-API"
+        source = gold_source + (" + " + "+".join(sorted(secondary_sources)) if secondary_sources else " + defaults")
+        if available_secondary < 3:
+            warnings.append("يُعرض سعر الذهب من مصدر احتياطي مع مؤشرات ثانوية افتراضية.")
 
     result: Dict[str, Any] = {
         "current_price": current_price,
         "price_change": price_change,
+        "gold_change_1d": observed_price_change,
+        "gold_change_5d": gold_change_5d,
+        "gold_change_20d": gold_change_20d,
+        "gold_volatility_10d": gold_volatility_10d,
+        "gold_history_available": gold_close is not None and len(gold_close) >= 6,
         "volume_spike": 1.0,
         "dxy_change": dxy_change if dxy_change is not None else 0.0,
         "sp500_change_5d": nasdaq_change if nasdaq_change is not None else 0.0,
@@ -246,3 +290,32 @@ def fetch_live_data() -> Optional[Dict[str, Any]]:
         "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
     return result
+
+
+def fetch_live_data(force_refresh: bool = False) -> Optional[Dict[str, Any]]:
+    """تحديث البيانات وحفظ آخر لقطة ناجحة، ثم استخدام اللقطة عند تعذر المصادر.
+
+    ``force_refresh`` محفوظ للتوافق مع زر التحديث؛ التخزين المحلي لا يمنع
+    المحاولة الحية، بل يمنح التطبيق نسخة مستقرة عند انقطاع المصدر.
+    """
+    del force_refresh
+    fresh_data = _fetch_from_sources()
+    if fresh_data is not None:
+        fresh_data["storage_status"] = "fresh"
+        if not save_cached_data(fresh_data):
+            fresh_data.setdefault("data_warnings", []).append(
+                "تعذر حفظ آخر تحديث محلياً؛ سيستمر التطبيق مؤقتاً ببيانات الجلسة."
+            )
+        return fresh_data
+
+    cached_data = load_cached_data()
+    if cached_data is None:
+        return None
+
+    warnings = list(cached_data.get("data_warnings", []))
+    warnings.append("تعذر تحديث المصادر الحية؛ تم استخدام آخر لقطة محفوظة محلياً.")
+    cached_data["data_warnings"] = warnings
+    cached_data["data_quality"] = "cached"
+    cached_data["storage_status"] = "cached"
+    cached_data["data_source"] = f"التخزين المحلي · {cached_data.get('data_source', 'مصادر سابقة')}"
+    return cached_data
